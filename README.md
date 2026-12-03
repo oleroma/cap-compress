@@ -41,6 +41,11 @@ build.cmd
 This builds `build\cap-compress.exe` with the C# compiler that ships with
 Windows (.NET Framework 4.x), so nothing needs installing.
 
+Release builds run on the PC in Git Bash, with `bash .agents/agent-build pc <branch>`
+from `D:\dev\cap-compress`: the repo's `build` hook runs `build.cmd` through `cmd //c`,
+and each build is published as a pre-release on its `build/<n>` tag.
+[How builds run on Windows](.agents/docs/building.md) explains the steps every repo shares.
+
 ## Tests
 
 The tests run in the background and never take focus or send input to the
