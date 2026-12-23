@@ -2,6 +2,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Threading;
 using CapCompress;
 
@@ -78,6 +79,11 @@ static class EngineTest
         Check(Engine.AudioArgs(obs, new Settings { MixAudio = false }, obsPlan).Contains("-map 0:a:0 "), "mixing off keeps the first track");
         Check(Engine.AudioArgs(obs, new Settings { Mute = true }, Engine.MakePlan(obs, new Settings { Mute = true })).StartsWith(" -an"), "mute drops every track");
 
+        NvencSizes();
+        ArgumentFixes(v, auto);
+        ProbeText();
+        Unpacking();
+
         if (args.Length >= 3 && args[0] == "download")
         {
             var flag = new CancelFlag();
@@ -96,6 +102,7 @@ static class EngineTest
 
             Encode(ffmpeg, ffprobe, info, new Settings { TargetMB = 5, TrimStart = 5, TrimEnd = 25 }, Path.Combine(dir, "x264 trim.mp4"));
             if (nvenc) Encode(ffmpeg, ffprobe, info, new Settings { TargetMB = 8, Nvenc = true }, Path.Combine(dir, "nvenc.mp4"));
+            Encode(ffmpeg, ffprobe, info, new Settings { TargetMB = 0 }, Path.Combine(dir, "smallest.mp4"));
             Encode(ffmpeg, ffprobe, info, new Settings { TargetMB = 3, Mute = true, TrimEnd = 10, AutoRes = false, Short = 360, AutoFps = false, Fps = 24 }, Path.Combine(dir, "manual mute.mp4"));
 
             var flag = new CancelFlag();
@@ -114,6 +121,74 @@ static class EngineTest
 
         Console.WriteLine(failed == 0 ? "ALL PASSED" : failed + " FAILED");
         return failed;
+    }
+
+    // H.264 NVENC refuses frames under 145 pixels wide or over 4096 either way.
+    static void NvencSizes()
+    {
+        var clip = new VideoInfo { Path = "x", SizeBytes = 400L << 20, Duration = 240, Width = 1080, Height = 1920, Fps = 30, AudioTracks = 1 };
+        var plan = Engine.MakePlan(clip, new Settings { Nvenc = true, AutoFps = false, Fps = 24 });
+        Check(plan.Short >= 146, "NVENC never goes under its smallest width: " + plan.Short + "p");
+        Check(Engine.MakePlan(clip, new Settings { AutoFps = false, Fps = 24 }).Short == 144, "x264 still can");
+        var wide = new VideoInfo { Path = "x", SizeBytes = 900L << 20, Duration = 30, Width = 5120, Height = 1440, Fps = 60 };
+        plan = Engine.MakePlan(wide, new Settings { Nvenc = true, NoLimit = true });
+        Check(plan.OutLong == 4096 && plan.Short == 1152, "NVENC stops at 4096 pixels: " + plan.OutLong + "x" + plan.Short);
+        Check(Engine.MakePlan(wide, new Settings { NoLimit = true }).OutLong == 5120, "x264 keeps the full width");
+    }
+
+    static void ArgumentFixes(VideoInfo v, Plan plan)
+    {
+        Check(!Engine.Pass1Args(500, "log", "out.part.mp4").Contains("-f null"), "both x264 passes write mp4, so they get the same frames");
+        Check(Engine.BaseArgs(v, new Settings(), plan, false).Contains("-map_metadata -1"), "metadata such as GPS isn't copied");
+        Check(!Engine.AudioArgs(v, new Settings(), plan).Contains("-ac"), "stereo is left as it is");
+        var surround = new VideoInfo { Path = "x", SizeBytes = v.SizeBytes, Duration = v.Duration, Width = v.Width, Height = v.Height, Fps = v.Fps, AudioTracks = 1, AudioChannels = 6 };
+        Check(Engine.AudioArgs(surround, new Settings(), plan).Contains("-ac 2"), "surround becomes stereo");
+    }
+
+    static void ProbeText()
+    {
+        var info = new VideoInfo { Fps = 1000 };
+        Engine.ReadTimes(info, "0.000000\r\n0.080000\r\n0.040000\r\nN/A\r\n0.120000\r\n");
+        Check(Math.Abs(info.Duration - 0.16) < 0.001 && Math.Abs(info.Fps - 25) < 0.01, "a missing length is read from the frames: " + info.Duration + " s at " + info.Fps);
+        var photo = new VideoInfo();
+        Engine.ReadTimes(photo, "0.000000\n");
+        Check(photo.Duration == 0, "a single picture still isn't a video");
+
+        var ts = new VideoInfo();
+        Engine.ReadAudio(ts, "index=1\nchannels=2\nindex=2\nchannels=6\nindex=1\nchannels=2\nindex=2\nchannels=6\n");
+        Check(ts.AudioTracks == 2 && ts.AudioChannels == 6, "tracks listed twice count once: " + ts.AudioTracks);
+    }
+
+    // The ffmpeg download: only complete tools may get their final names.
+    static void Unpacking()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "cap-compress-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string whole = MakeZip(dir, "whole.zip", "ffmpeg.exe", "ffprobe.exe"), half = MakeZip(dir, "half.zip", "ffmpeg.exe");
+            string dest = Path.Combine(dir, "ffmpeg");
+            Directory.CreateDirectory(dest);
+            bool refused = false, stopped = false;
+            try { Engine.UnpackFfmpeg(half, dest, new CancelFlag()); }
+            catch (Exception) { refused = true; }
+            Check(refused && Directory.GetFiles(dest).Length == 0, "an incomplete download leaves no tools behind");
+            try { Engine.UnpackFfmpeg(whole, dest, new CancelFlag { Cancelled = true }); }
+            catch (CancelledException) { stopped = true; }
+            Check(stopped && Directory.GetFiles(dest).Length == 0, "cancel works while unpacking");
+            Engine.UnpackFfmpeg(whole, dest, new CancelFlag());
+            Check(Directory.GetFiles(dest).Length == 2 && File.Exists(Path.Combine(dest, "ffprobe.exe")), "a whole download gives both tools");
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    static string MakeZip(string dir, string name, params string[] tools)
+    {
+        string path = Path.Combine(dir, name);
+        using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+            foreach (string tool in tools)
+                using (var to = new StreamWriter(zip.CreateEntry("ffmpeg/bin/" + tool).Open())) to.Write("tool");
+        return path;
     }
 
     static void Encode(string ffmpeg, string ffprobe, VideoInfo info, Settings s, string output)

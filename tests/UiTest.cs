@@ -122,6 +122,13 @@ namespace CapCompress
             Check(res.Value >= shortAtHighFps, "lowering fps raises the resolution limit");
             Check(fps.Value >= 24, "fps stays at 24 or above");
 
+            Move(target, target.Maximum - 1);
+            string roomy = Lead(Txt("resValue"));
+            Move(target, target.Minimum);
+            Move(target, target.Maximum - 1);
+            Check(Lead(Txt("resValue")) == roomy, "a hand-picked resolution comes back when the size goes up again: " + Txt("resValue"));
+            Move(target, 20);
+
             Get<Toggle>("autoFps").Checked = true;
             State("auto fps");
             Check(!fps.Enabled, "Auto frame rate disables the frame rate slider");
@@ -169,10 +176,10 @@ namespace CapCompress
             Get<Toggle>("mute").Checked = true;
             var enc = Get<Segmented>("encoder");
             if (enc.Items.Count > 1) enc.SelectedIndex = 1;
-            Get<Toggle>("autoRes").Checked = false;
+            trim.UserSet(true, int.MaxValue);   // as after a restart, when trim starts over
             Move(target, 50);
             Move(fps, 30);
-            Move(res, 1);
+            Get<Toggle>("autoRes").Checked = false;   // not moving the slider: what Auto showed is what's kept
             Get<Toggle>("autoFps").Checked = true;
             rememberedTarget = Lead(Txt("targetValue"));
             rememberedFps = fps.Value;

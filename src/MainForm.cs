@@ -55,6 +55,8 @@ namespace CapCompress
         VideoInfo video;
         Plan plan;
         CancelFlag cancel;
+        Thread job;         // the encode or download that cancel stops
+        const int CleanupWaitMs = 5000;
         bool updating;
         bool busy;
         bool downloading;   // busy with the ffmpeg download rather than an encode
@@ -177,8 +179,21 @@ namespace CapCompress
             trim.Scroll += (o, e) => Recalculate();
             res.Scroll += (o, e) => { manualShort = plan.Rungs[res.Value]; prefs.Short = manualShort; resFirst = true; Recalculate(); };
             fps.Scroll += (o, e) => { manualFps = fps.Value; prefs.Fps = manualFps; resFirst = false; Recalculate(); };
-            autoRes.CheckedChanged += (o, e) => { if (plan != null) manualShort = plan.Short; if (!updating) prefs.AutoRes = autoRes.Checked; changed(o, e); };
-            autoFps.CheckedChanged += (o, e) => { if (plan != null) manualFps = plan.Fps; if (!updating) prefs.AutoFps = autoFps.Checked; changed(o, e); };
+            // Turning Auto off keeps what it showed, as if picked by hand.
+            autoRes.CheckedChanged += (o, e) =>
+            {
+                if (updating) return;
+                prefs.AutoRes = autoRes.Checked;
+                if (!autoRes.Checked) prefs.Short = manualShort = plan.Short;
+                Recalculate();
+            };
+            autoFps.CheckedChanged += (o, e) =>
+            {
+                if (updating) return;
+                prefs.AutoFps = autoFps.Checked;
+                if (!autoFps.Checked) prefs.Fps = manualFps = plan.Fps;
+                Recalculate();
+            };
             mute.CheckedChanged += (o, e) => { if (!updating) prefs.Mute = mute.Checked; changed(o, e); };
             rate.Scroll += (o, e) => { manualKbps = Rates[rate.Value]; prefs.VideoKbps = manualKbps; Recalculate(); };
             autoRate.CheckedChanged += (o, e) => { if (!updating) prefs.AutoBitrate = autoRate.Checked; changed(o, e); };
@@ -194,7 +209,11 @@ namespace CapCompress
             FormClosing += (o, e) =>
             {
                 if (cancel != null && !ConfirmClose(e.CloseReason)) { e.Cancel = true; return; }
-                if (cancel != null) cancel.Cancel();
+                if (cancel != null)
+                {
+                    cancel.Cancel();
+                    job.Join(CleanupWaitMs);   // it deletes its unfinished files on the way out
+                }
                 SaveWindow();
                 prefs.Save();
             };
@@ -281,7 +300,7 @@ namespace CapCompress
             bool download = ThemedDialog.Ask(this, "ffmpeg needed", new string[,]
             {
                 { null, "This app needs ffmpeg, which wasn't found." },
-                { null, "Download it now (about 100 MB) from gyan.dev into a folder next to this app?" }
+                { null, "Download it now (about 100 MB) from GitHub into a folder next to this app?" }
             }, "Download", "Not now");
             if (!download)
             {
@@ -299,7 +318,12 @@ namespace CapCompress
             var worker = new Thread(() =>
             {
                 string error = null;
-                try { Engine.DownloadFfmpeg(dest, p => Ui(() => { progress.Value = p * 10; status.Text = "Downloading ffmpeg... " + p + "%"; }), flag); }
+                try { Engine.DownloadFfmpeg(dest, p => Ui(() =>
+                {
+                    if (flag.Cancelled) return;
+                    progress.Value = p * 10;
+                    status.Text = "Downloading ffmpeg... " + p + "%";
+                }), flag); }
                 catch (CancelledException) { error = "Download cancelled."; }
                 catch (Exception ex) { error = "Couldn't download ffmpeg: " + ex.Message; }
                 Ui(() =>
@@ -314,6 +338,7 @@ namespace CapCompress
                     ToolsReady();
                 });
             });
+            job = worker;
             worker.IsBackground = true;
             worker.Start();
         }
@@ -466,8 +491,8 @@ namespace CapCompress
         {
             if (video == null) { SetInputs(); return; }
             plan = Engine.MakePlan(video, ReadSettings());
-            manualShort = plan.Short;
-            manualFps = plan.Fps;
+            // The plan may lower the hand-picked resolution and frame rate to fit. The picks themselves
+            // stay, so they come back when there's room again.
 
             updating = true;
             if (plan.CanReduce)
@@ -565,6 +590,7 @@ namespace CapCompress
                 {
                     long size = Engine.Run(tool, source, settings, runPlan, output, (f, text) => Ui(() =>
                     {
+                        if (flag.Cancelled) return;
                         progress.Value = (int)(f * 1000);
                         status.Text = string.Format("{0}... {1:0}%", text, f * 100);
                     }), flag);
@@ -591,6 +617,7 @@ namespace CapCompress
                     }
                 });
             });
+            job = worker;
             worker.IsBackground = true;
             worker.Start();
         }

@@ -21,13 +21,17 @@ everything else with ffmpeg.
   pick a combination that wouldn't fit. Lowering one raises the limit of the other.
 - **Encoder**: x264 (two-pass, best quality and size accuracy) or NVENC (much
   faster, NVIDIA GPUs). NVENC is offered only when a one-frame test encode
-  works at startup, so PCs without an NVIDIA card don't see it.
+  works at startup, so PCs without an NVIDIA card don't see it. It can't make
+  frames wider or taller than 4096 pixels, so it stops at the size that fits.
 - **Remove audio** gives the audio's share to the video.
 - **Mix all tracks** shows up for videos with several audio tracks (such as
   OBS recordings with the mic on its own track) and mixes them into one. Turn
   it off to keep only the first track.
 - **HDR** videos (phone clips in HLG or HDR10) are tone-mapped to normal SDR,
   so they don't come out grey and washed out.
+
+Surround sound becomes stereo. The original's metadata, such as a phone's GPS
+location, isn't copied.
 
 Opening a video doesn't freeze the window, and closing it during an encode
 asks first.
@@ -45,8 +49,8 @@ the window's size and place. Trim starts over for each video. They're kept in
 
 The app looks for `ffmpeg.exe` and `ffprobe.exe` next to itself, in an `ffmpeg`
 folder beside it, on `PATH`, and in winget's links folder. If none is found, it
-offers to download ffmpeg (about 100 MB, from gyan.dev) into an `ffmpeg` folder
-next to the app.
+offers to download ffmpeg 9.0.2 (about 110 MB, gyan.dev's build on GitHub) into an
+`ffmpeg` folder next to the app, and checks it against a known SHA-256 first.
 
 ## Building
 
