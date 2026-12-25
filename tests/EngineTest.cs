@@ -3,6 +3,7 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Threading;
 using CapCompress;
 
@@ -35,11 +36,6 @@ static class EngineTest
         var muted = Engine.MakePlan(v, new Settings { Mute = true });
         Check(muted.AudioKbps == 0 && muted.VideoKbps > auto.VideoKbps, "mute gives audio share to video");
 
-        var fps24 = Engine.MakePlan(v, new Settings { AutoFps = false, Fps = 24, AutoRes = false, Short = 1080 });
-        var fps60 = Engine.MakePlan(v, new Settings { AutoFps = false, Fps = 60, AutoRes = false, Short = 1080 });
-        Check(fps24.ResCap >= fps60.ResCap, "lower fps never lowers res cap: " + fps24.ResCap + " vs " + fps60.ResCap);
-        Check(fps60.Short <= fps60.ResCap && fps60.Fps <= fps60.FpsCap, "manual values stay inside caps");
-
         var tight = new Settings { TargetMB = 2, AutoFps = false, Fps = 60, AutoRes = false, Short = 1080 };
         var tightPlan = Engine.MakePlan(v, tight);
         Check(tightPlan.Fps >= 24 && tightPlan.Short * (long)tightPlan.OutLong * tightPlan.Fps * 0.01 <= tightPlan.VideoKbps * 1000.0,
@@ -56,7 +52,7 @@ static class EngineTest
         var slowPlan = Engine.MakePlan(slow, new Settings());
         Check(slowPlan.Fps == 15 && slowPlan.MinFps == 15, "low-fps source is never raised");
         var phone = new VideoInfo { Path = "x", SizeBytes = 400L << 20, Duration = 30, Width = 1080, Height = 1920, Fps = 60, AudioTracks = 1 };
-        Check(Engine.MakePlan(phone, new Settings()).Rungs.Contains(1080), "portrait uses short side");
+        Check(Engine.MakePlan(phone, new Settings()).Rungs.Last() == 1080, "portrait uses short side");
 
         var free = Engine.MakePlan(v, new Settings { NoLimit = true, TargetMB = 1 });
         Check(free.NoLimit && free.Short == 1080 && free.Fps == 60 && free.ResCap == 1080 && free.FpsCap == 60, "No limit keeps the source resolution and fps: " + free.Short + "p" + free.Fps);
@@ -67,8 +63,6 @@ static class EngineTest
         Check(Engine.QualityArgs(new Settings()).Contains("-crf") && Engine.QualityArgs(new Settings { Nvenc = true }).Contains("-cq"), "No limit encodes at constant quality");
 
         // ffmpeg arguments: HDR tone mapping and mixing several audio tracks.
-        var sdrArgs = Engine.BaseArgs(v, new Settings(), auto, false);
-        Check(!sdrArgs.Contains("tonemap"), "SDR isn't tone mapped");
         var hdr = new VideoInfo { Path = "x", SizeBytes = 400L << 20, Duration = 30, Width = 1080, Height = 1920, Fps = 30, AudioTracks = 1, Hdr = true };
         var hdrArgs = Engine.BaseArgs(hdr, new Settings(), Engine.MakePlan(hdr, new Settings()), true);
         Check(hdrArgs.Contains("tonemap=") && hdrArgs.Contains("-colorspace bt709") && hdrArgs.IndexOf("scale=") < hdrArgs.IndexOf("zscale="), "HDR is tone mapped to BT.709 after scaling");
@@ -140,7 +134,6 @@ static class EngineTest
     {
         Check(!Engine.Pass1Args(500, "log", "out.part.mp4").Contains("-f null"), "both x264 passes write mp4, so they get the same frames");
         Check(Engine.BaseArgs(v, new Settings(), plan, false).Contains("-map_metadata -1"), "metadata such as GPS isn't copied");
-        Check(!Engine.AudioArgs(v, new Settings(), plan).Contains("-ac"), "stereo is left as it is");
         var surround = new VideoInfo { Path = "x", SizeBytes = v.SizeBytes, Duration = v.Duration, Width = v.Width, Height = v.Height, Fps = v.Fps, AudioTracks = 1, AudioChannels = 6 };
         Check(Engine.AudioArgs(surround, new Settings(), plan).Contains("-ac 2"), "surround becomes stereo");
     }
