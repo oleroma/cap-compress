@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -17,7 +18,10 @@ namespace CapCompress
         public double Duration;
         public int Width, Height;
         public double Fps;
-        public bool HasAudio;
+        public int AudioTracks, AudioChannels;   // channels: the most any track has
+        public bool Hdr;         // PQ or HLG: needs tone mapping to look right in SDR
+
+        public bool HasAudio { get { return AudioTracks > 0; } }
 
         public int ShortSide { get { return Math.Min(Width, Height); } }
         public int LongSide { get { return Math.Max(Width, Height); } }
@@ -32,7 +36,12 @@ namespace CapCompress
         public bool AutoRes = true, AutoFps = true;
         public int Short;        // used when AutoRes is off
         public int Fps;          // used when AutoFps is off
+        public bool ResFirst;    // both manual and they don't fit together: resolution was set last, so it wins
         public bool Nvenc, Mute;
+        public bool MixAudio = true;   // with several audio tracks, mix them all instead of keeping the first
+        public bool NoLimit;           // no target size: the size is what the encode comes out at
+        public bool AutoBitrate = true;  // with NoLimit: constant quality; off: VideoKbps
+        public int VideoKbps;            // used with NoLimit when AutoBitrate is off
     }
 
     public class Plan
@@ -40,6 +49,7 @@ namespace CapCompress
         public double Kept;
         public double MinMB, MaxMB, TargetMB;
         public bool CanReduce;
+        public bool NoLimit;
         public int AudioKbps, VideoKbps;
         public List<int> Rungs;
         public int Short, Fps, MinFps, ResCap, FpsCap;
@@ -70,9 +80,21 @@ namespace CapCompress
         // Auto aims for the goal.
         const double FloorX264 = 0.01, FloorNvenc = 0.02, Goal = 0.1;
         const int MinVideoX264 = 50, MinVideoNvenc = 100, MinAudio = 48, FpsFloor = 24;
+        // Constant quality for No limit: visually close to the source for both encoders.
+        public const int Crf = 20, Cq = 23;
+        const int NoLimitAudio = 128, StereoChannels = 2;
+        // A retry may go this far under the smallest planned video bitrate: at the smallest target,
+        // file overhead alone can push the first try over.
+        const double RetryFloorShare = 0.6;
+        // Frame sizes H.264 NVENC takes: at least 145 pixels wide, at most 4096 either way.
+        const int MinSideNvenc = 146, MaxSideNvenc = 4096;
         static readonly int[] Ladder = { 144, 240, 360, 480, 540, 720, 900, 1080, 1440, 2160, 2880, 4320 };
 
-        public const string FfmpegZipUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+        // One fixed version, so the download can be checked. Change both together.
+        public const string FfmpegZipUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip";
+        const string FfmpegZipSha256 = "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba";
+        static readonly string[] FfmpegTools = { "ffmpeg.exe", "ffprobe.exe" };
+        const int CancelPollMs = 200, AbortWaitMs = 5000;
 
         static long Pixels(VideoInfo v, int shortSide)
         {
@@ -110,8 +132,18 @@ namespace CapCompress
             double totalKbps = p.TargetMB * Mb * 8 * Usable / p.Kept / 1000;
             p.AudioKbps = !hasAudio ? 0 : totalKbps >= 1000 ? 128 : totalKbps >= 300 ? 96 : totalKbps >= 120 ? 64 : MinAudio;
             p.VideoKbps = Math.Max(1, (int)(totalKbps - p.AudioKbps));
+            if (s.NoLimit)
+            {
+                // No bitrate to share out, so nothing caps resolution or fps below the source.
+                // VideoKbps is only a stand-in big enough for the caps; the encode uses CRF/CQ.
+                p.NoLimit = true;
+                p.CanReduce = true;
+                p.AudioKbps = hasAudio ? NoLimitAudio : 0;
+                // A bitrate picked by hand caps resolution and fps like a size does.
+                p.VideoKbps = s.AutoBitrate ? 1000000 : Math.Max(minVideo, s.VideoKbps);
+            }
 
-            p.Rungs = MakeRungs(v);
+            p.Rungs = MakeRungs(v, s.Nvenc);
             p.MinFps = Math.Min(FpsFloor, v.MaxFps);
 
             Func<int, int> resCap = fps =>
@@ -157,6 +189,11 @@ namespace CapCompress
                 foreach (int f in new[] { v.MaxFps, 30 })
                     if (f <= v.MaxFps && f > p.Fps && Bpp(v, p.Short, f, p.VideoKbps) >= Goal) { p.Fps = f; break; }
             }
+            else if (s.ResFirst)
+            {
+                p.Short = Math.Min(NearestRung(p.Rungs, s.Short), resCap(p.MinFps));
+                p.Fps = Math.Min(Clamp(s.Fps, p.MinFps, v.MaxFps), fpsCap(p.Short));
+            }
             else
             {
                 p.Fps = Clamp(s.Fps, p.MinFps, v.MaxFps);
@@ -170,13 +207,20 @@ namespace CapCompress
             return p;
         }
 
-        static List<int> MakeRungs(VideoInfo v)
+        static List<int> MakeRungs(VideoInfo v, bool nvenc)
         {
-            int source = v.ShortSide / 2 * 2;
+            int smallest = 0, largest = v.ShortSide / 2 * 2;
+            if (nvenc)
+            {
+                // The short side can be the width, also for phone videos stored rotated.
+                smallest = MinSideNvenc;
+                if (v.LongSide > MaxSideNvenc) largest = (int)((double)MaxSideNvenc * v.ShortSide / v.LongSide) / 2 * 2;
+                largest = Math.Max(smallest, largest);
+            }
             var rungs = new List<int>();
             foreach (int r in Ladder)
-                if (r < source) rungs.Add(r);
-            rungs.Add(source);
+                if (r >= smallest && r < largest) rungs.Add(r);
+            rungs.Add(largest);
             return rungs;
         }
 
@@ -220,30 +264,25 @@ namespace CapCompress
             try
             {
                 using (var web = new WebClient())
-                using (var done = new ManualResetEvent(false))
                 {
+                    var done = new ManualResetEvent(false);   // not disposed: a late callback may still set it
                     Exception error = null;
-                    web.DownloadProgressChanged += (o, e) =>
-                    {
-                        percent(e.ProgressPercentage);
-                        if (cancel.Cancelled) web.CancelAsync();
-                    };
+                    web.DownloadProgressChanged += (o, e) => percent(e.ProgressPercentage);
                     web.DownloadFileCompleted += (o, e) => { error = e.Error; done.Set(); };
                     web.DownloadFileAsync(new Uri(FfmpegZipUrl), zip);
-                    done.WaitOne();
+                    // Checked on a timer, not on progress: a stalled download reports none.
+                    while (!done.WaitOne(CancelPollMs))
+                    {
+                        if (!cancel.Cancelled) continue;
+                        web.CancelAsync();
+                        done.WaitOne(AbortWaitMs);   // so the zip is closed and can be deleted
+                        break;
+                    }
                     if (cancel.Cancelled) throw new CancelledException();
                     if (error != null) throw error;
                 }
-                using (var archive = ZipFile.OpenRead(zip))
-                {
-                    foreach (var entry in archive.Entries)
-                    {
-                        if (entry.Name == "ffmpeg.exe" || entry.Name == "ffprobe.exe")
-                            entry.ExtractToFile(Path.Combine(destDir, entry.Name), true);
-                    }
-                }
-                if (!File.Exists(Path.Combine(destDir, "ffmpeg.exe")) || !File.Exists(Path.Combine(destDir, "ffprobe.exe")))
-                    throw new Exception("The download didn't contain ffmpeg.exe and ffprobe.exe.");
+                if (Sha256(zip) != FfmpegZipSha256) throw new Exception("The downloaded file isn't the expected one.");
+                UnpackFfmpeg(zip, destDir, cancel);
             }
             finally
             {
@@ -251,9 +290,96 @@ namespace CapCompress
             }
         }
 
+        static string Sha256(string path)
+        {
+            using (var sha = SHA256.Create())
+            using (var file = File.OpenRead(path))
+                return BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "").ToLowerInvariant();
+        }
+
+        // Both tools are written under other names and renamed only when complete, so an unpacking
+        // that's interrupted never leaves a broken tool for FindTool to find.
+        internal static void UnpackFfmpeg(string zip, string destDir, CancelFlag cancel)
+        {
+            Func<string, string> unpacked = tool => Path.Combine(destDir, tool + ".new");
+            try
+            {
+                using (var archive = ZipFile.OpenRead(zip))
+                    foreach (var entry in archive.Entries)
+                        if (Array.IndexOf(FfmpegTools, entry.Name) >= 0) Unpack(entry, unpacked(entry.Name), cancel);
+                foreach (string tool in FfmpegTools)
+                    if (!File.Exists(unpacked(tool))) throw new Exception("The download didn't contain ffmpeg.exe and ffprobe.exe.");
+                foreach (string tool in FfmpegTools)
+                {
+                    string path = Path.Combine(destDir, tool);
+                    File.Delete(path);
+                    File.Move(unpacked(tool), path);
+                }
+            }
+            finally
+            {
+                foreach (string tool in FfmpegTools)
+                    try { File.Delete(unpacked(tool)); } catch { }
+            }
+        }
+
+        static void Unpack(ZipArchiveEntry entry, string path, CancelFlag cancel)
+        {
+            var buffer = new byte[1 << 20];
+            using (var from = entry.Open())
+            using (var to = File.Create(path))
+            {
+                int read;
+                while ((read = from.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (cancel.Cancelled) throw new CancelledException();
+                    to.Write(buffer, 0, read);
+                }
+            }
+        }
+
         public static bool HasEncoder(string ffmpeg, string encoder)
         {
             try { return Capture(ffmpeg, "-hide_banner -encoders").Contains(" " + encoder + " "); }
+            catch { return false; }
+        }
+
+        public static bool HasFilter(string ffmpeg, string filter)
+        {
+            try { return Capture(ffmpeg, "-hide_banner -filters").Contains(" " + filter + " "); }
+            catch { return false; }
+        }
+
+        // An ffmpeg built with an encoder can still lack the hardware for it (NVENC without an
+        // NVIDIA card), so this encodes one small frame to be sure. Slow (about a second): call it
+        // off the UI thread.
+        public static bool EncoderWorks(string ffmpeg, string encoder)
+        {
+            if (!HasEncoder(ffmpeg, encoder)) return false;
+            var psi = new ProcessStartInfo(ffmpeg,
+                "-hide_banner -loglevel error -nostdin -f lavfi -i color=c=black:s=256x256:r=25 -frames:v 1 -c:v " + encoder + " -f null -")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            try
+            {
+                using (var proc = Process.Start(psi))
+                {
+                    proc.OutputDataReceived += (o, e) => { };
+                    proc.ErrorDataReceived += (o, e) => { };
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    if (!proc.WaitForExit(20000))
+                    {
+                        try { proc.Kill(); } catch { }
+                        return false;
+                    }
+                    return proc.ExitCode == 0;
+                }
+            }
             catch { return false; }
         }
 
@@ -283,7 +409,7 @@ namespace CapCompress
         {
             var v = new VideoInfo { Path = path, SizeBytes = new FileInfo(path).Length };
             string text = Capture(ffprobe, string.Format(
-                "-v error -select_streams v:0 -show_entries stream=width,height,avg_frame_rate,r_frame_rate:format=duration -of default=nw=1 \"{0}\"", path));
+                "-v error -select_streams v:0 -show_entries stream=width,height,avg_frame_rate,r_frame_rate,color_transfer:format=duration -of default=nw=1 \"{0}\"", path));
             double avg = 0, raw = 0;
             foreach (string line in text.Split('\n'))
             {
@@ -294,14 +420,50 @@ namespace CapCompress
                 else if (kv[0] == "duration") double.TryParse(kv[1], NumberStyles.Float, CultureInfo.InvariantCulture, out v.Duration);
                 else if (kv[0] == "avg_frame_rate") avg = ParseRate(kv[1]);
                 else if (kv[0] == "r_frame_rate") raw = ParseRate(kv[1]);
+                else if (kv[0] == "color_transfer") v.Hdr = kv[1] == "smpte2084" || kv[1] == "arib-std-b67";
             }
+            v.Fps = avg > 0 ? avg : raw > 0 ? raw : 30;
+            // Browser recordings and files from a recorder that crashed have no stored length, and
+            // often a wrong frame rate: read both from the frames' times.
+            if (v.Width > 0 && v.Height > 0 && v.Duration <= 0)
+                ReadTimes(v, Capture(ffprobe, string.Format(
+                    "-v error -select_streams v:0 -show_entries packet=pts_time -of default=nw=1:nk=1 \"{0}\"", path)));
             if (v.Width <= 0 || v.Height <= 0 || v.Duration <= 0)
                 throw new Exception("This file doesn't look like a video that can be read.");
-            v.Fps = avg > 0 ? avg : raw > 0 ? raw : 30;
-            string audio = Capture(ffprobe, string.Format(
-                "-v error -select_streams a:0 -show_entries stream=codec_type -of default=nw=1 \"{0}\"", path));
-            v.HasAudio = audio.Contains("audio");
+            ReadAudio(v, Capture(ffprobe, string.Format(
+                "-v error -select_streams a -show_entries stream=index,channels -of default=nw=1 \"{0}\"", path)));
             return v;
+        }
+
+        // Length and average frame rate from the frames' times, one per line, in any order.
+        internal static void ReadTimes(VideoInfo v, string times)
+        {
+            double first = double.MaxValue, last = double.MinValue, time;
+            int frames = 0;
+            foreach (string line in times.Split('\n'))
+            {
+                if (!double.TryParse(line.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out time)) continue;
+                first = Math.Min(first, time);
+                last = Math.Max(last, time);
+                frames++;
+            }
+            if (frames < 2 || last <= first) return;
+            v.Fps = (frames - 1) / (last - first);
+            v.Duration = frames / v.Fps;   // the last frame is shown too
+        }
+
+        // Counts each track once: ffprobe lists a .ts file's tracks twice.
+        internal static void ReadAudio(VideoInfo v, string streams)
+        {
+            var tracks = new HashSet<string>();
+            foreach (string line in streams.Split('\n'))
+            {
+                string[] kv = line.Trim().Split('=');
+                int channels;
+                if (kv[0] == "index") tracks.Add(kv[1]);
+                else if (kv[0] == "channels" && int.TryParse(kv[1], out channels)) v.AudioChannels = Math.Max(v.AudioChannels, channels);
+            }
+            v.AudioTracks = tracks.Count;
         }
 
         static double ParseRate(string rate)
@@ -332,23 +494,25 @@ namespace CapCompress
             string part = output + ".part.mp4";
             string passlog = Path.Combine(Path.GetTempPath(), "cap-compress-" + Guid.NewGuid().ToString("N"));
             long targetBytes = (long)(p.TargetMB * Mb);
-            int minVideo = s.Nvenc ? MinVideoNvenc : MinVideoX264;
+            int minVideo = (int)((s.Nvenc ? MinVideoNvenc : MinVideoX264) * RetryFloorShare);
             int video = p.VideoKbps;
+            bool toneMap = v.Hdr && HasFilter(ffmpeg, "zscale");
             try
             {
+                if (p.NoLimit) return RunNoLimit(ffmpeg, v, s, p, output, part, passlog, toneMap, progress, cancel);
                 for (int attempt = 1; attempt <= 4; attempt++)
                 {
                     string label = attempt == 1 ? "" : string.Format(" (retry {0})", attempt - 1);
                     if (s.Nvenc)
                     {
-                        Encode(ffmpeg, BaseArgs(v, s, p, video) + NvencArgs(video) + AudioArgs(p) + Quote(part), p.Kept,
+                        Encode(ffmpeg, BaseArgs(v, s, p, toneMap) + NvencArgs(video) + AudioArgs(v, s, p) + Quote(part), p.Kept,
                                f => progress(f, "Encoding" + label), cancel);
                     }
                     else
                     {
-                        Encode(ffmpeg, BaseArgs(v, s, p, video) + X264Args(video) + string.Format(" -pass 1 -passlogfile {0} -an -f null NUL", Quote(passlog)), p.Kept,
+                        Encode(ffmpeg, BaseArgs(v, s, p, toneMap) + Pass1Args(video, passlog, part), p.Kept,
                                f => progress(f * 0.35, "Analysing" + label), cancel);
-                        Encode(ffmpeg, BaseArgs(v, s, p, video) + X264Args(video) + string.Format(" -pass 2 -passlogfile {0}", Quote(passlog)) + AudioArgs(p) + Quote(part), p.Kept,
+                        Encode(ffmpeg, BaseArgs(v, s, p, toneMap) + X264Args(video) + string.Format(" -pass 2 -passlogfile {0}", Quote(passlog)) + AudioArgs(v, s, p) + Quote(part), p.Kept,
                                f => progress(0.35 + f * 0.65, "Encoding" + label), cancel);
                     }
 
@@ -374,20 +538,58 @@ namespace CapCompress
             }
         }
 
+        // One encode at constant quality, or at the bitrate picked by hand; the size is whatever it
+        // comes out at, even bigger than the source. No retries: there's no target to hit.
+        static long RunNoLimit(string ffmpeg, VideoInfo v, Settings s, Plan p, string output, string part, string passlog,
+                               bool toneMap, Action<double, string> progress, CancelFlag cancel)
+        {
+            if (s.AutoBitrate)
+                Encode(ffmpeg, BaseArgs(v, s, p, toneMap) + QualityArgs(s) + AudioArgs(v, s, p) + Quote(part), p.Kept,
+                       f => progress(f, "Encoding"), cancel);
+            else if (s.Nvenc)
+                Encode(ffmpeg, BaseArgs(v, s, p, toneMap) + NvencArgs(p.VideoKbps) + AudioArgs(v, s, p) + Quote(part), p.Kept,
+                       f => progress(f, "Encoding"), cancel);
+            else
+            {
+                Encode(ffmpeg, BaseArgs(v, s, p, toneMap) + Pass1Args(p.VideoKbps, passlog, part), p.Kept,
+                       f => progress(f * 0.35, "Analysing"), cancel);
+                Encode(ffmpeg, BaseArgs(v, s, p, toneMap) + X264Args(p.VideoKbps) + string.Format(" -pass 2 -passlogfile {0}", Quote(passlog)) + AudioArgs(v, s, p) + Quote(part), p.Kept,
+                       f => progress(0.35 + f * 0.65, "Encoding"), cancel);
+            }
+            long size = new FileInfo(part).Length;
+            File.Move(part, output);
+            progress(1, "Done");
+            return size;
+        }
+
+        internal static string QualityArgs(Settings s)
+        {
+            return s.Nvenc
+                ? string.Format(" -c:v h264_nvenc -preset p7 -tune hq -rc vbr -cq {0} -b:v 0 -multipass fullres", Cq)
+                : string.Format(" -c:v libx264 -preset slow -crf {0}", Crf);
+        }
+
         static string Quote(string path) { return " \"" + path + "\""; }
 
-        static string BaseArgs(VideoInfo v, Settings s, Plan p, int video)
+        // Internal so the tests can check the arguments.
+        internal static string BaseArgs(VideoInfo v, Settings s, Plan p, bool toneMap)
         {
             var a = new StringBuilder("-hide_banner -loglevel error -nostats -nostdin -progress pipe:1 -y");
             if (s.TrimStart > 0) a.AppendFormat(CultureInfo.InvariantCulture, " -ss {0:0.###}", s.TrimStart);
             a.Append(" -i").Append(Quote(v.Path));
             a.AppendFormat(CultureInfo.InvariantCulture, " -t {0:0.###}", p.Kept);
-            a.Append(" -map 0:v:0 -sn -dn");
+            // Metadata is left out: phones store the GPS location there, and these files get shared.
+            a.Append(" -map 0:v:0 -sn -dn -map_metadata -1");
             a.Append(" -vf \"");
             if (p.Fps < v.MaxFps) a.AppendFormat("fps={0},", p.Fps);
             // Works for landscape and for phone videos stored rotated.
-            a.AppendFormat("scale='if(gte(iw,ih),-2,{0})':'if(gte(iw,ih),{0},-2)'\"", p.Short);
-            a.Append(" -pix_fmt yuv420p");
+            a.AppendFormat("scale='if(gte(iw,ih),-2,{0})':'if(gte(iw,ih),{0},-2)'", p.Short);
+            // HDR (PQ or HLG) squeezed straight into yuv420p looks grey and washed out: map it to
+            // SDR BT.709 first. After the scale, so the float maths runs on fewer pixels.
+            if (toneMap)
+                a.Append(",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv");
+            a.Append("\" -pix_fmt yuv420p");
+            if (toneMap) a.Append(" -color_primaries bt709 -color_trc bt709 -colorspace bt709");
             return a.ToString();
         }
 
@@ -396,14 +598,33 @@ namespace CapCompress
             return string.Format(" -c:v libx264 -preset slow -b:v {0}k -maxrate {1}k -bufsize {2}k", video, video * 3 / 2, video * 2);
         }
 
+        // Writes an mp4 that pass 2 replaces, not "-f null": ffmpeg times frames differently for the
+        // two, so with an uneven frame rate the passes got different frames and x264 failed.
+        internal static string Pass1Args(int video, string passlog, string part)
+        {
+            return X264Args(video) + string.Format(" -pass 1 -passlogfile {0} -an", Quote(passlog)) + Quote(part);
+        }
+
         static string NvencArgs(int video)
         {
             return string.Format(" -c:v h264_nvenc -preset p7 -tune hq -rc vbr -multipass fullres -b:v {0}k -maxrate {1}k -bufsize {2}k", video, video * 3 / 2, video * 2);
         }
 
-        static string AudioArgs(Plan p)
+        internal static string AudioArgs(VideoInfo v, Settings s, Plan p)
         {
-            string audio = p.AudioKbps > 0 ? string.Format(" -map 0:a:0 -c:a aac -b:a {0}k", p.AudioKbps) : " -an";
+            string audio;
+            if (p.AudioKbps == 0) audio = " -an";
+            else if (v.AudioTracks > 1 && s.MixAudio)
+            {
+                // OBS puts the mic and the desktop on separate tracks; keeping only the first loses one.
+                var mix = new StringBuilder(" -filter_complex \"");
+                for (int i = 0; i < v.AudioTracks; i++) mix.AppendFormat("[0:a:{0}]", i);
+                mix.AppendFormat("amix=inputs={0}:duration=longest:dropout_transition=0:normalize=0[a]\" -map \"[a]\"", v.AudioTracks);
+                audio = mix.ToString() + string.Format(" -c:a aac -b:a {0}k", p.AudioKbps);
+            }
+            else audio = string.Format(" -map 0:a:0 -c:a aac -b:a {0}k", p.AudioKbps);
+            // Surround sound needs far more bitrate than the budget gives it.
+            if (p.AudioKbps > 0 && v.AudioChannels > StereoChannels) audio += " -ac " + StereoChannels;
             return audio + " -movflags +faststart";
         }
 
@@ -437,6 +658,7 @@ namespace CapCompress
                 };
                 proc.Start();
                 cancel.Current = proc;
+                if (cancel.Cancelled) cancel.Cancel();   // cancelled while ffmpeg was starting
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
                 proc.WaitForExit();

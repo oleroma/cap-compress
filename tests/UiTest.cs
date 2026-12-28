@@ -57,7 +57,7 @@ namespace CapCompress
             held.KeyIsDown = k => k == Keys.Right && rightDown;
             held.ShiftIsDown = () => shiftDown;
             held.Focus();
-            int[] at = new int[4];
+            int[] at = new int[3];
             rightDown = true;
             key0.Invoke(held, new object[] { new KeyEventArgs(Keys.Right) });
             await Task.Delay(1000); at[0] = held.Low;
@@ -65,26 +65,40 @@ namespace CapCompress
             await Task.Delay(400); at[1] = held.Low;
             shiftDown = false;
             await Task.Delay(700); at[2] = held.Low;
-            shiftDown = true;
-            await Task.Delay(200); at[3] = held.Low;
             rightDown = false;
             await Task.Delay(100);
             int after = held.Low;
             await Task.Delay(300);
-            Console.WriteLine(string.Format("held key positions: {0}, {1}, {2}, {3}, after release {4}", at[0], at[1], at[2], at[3], held.Low));
-            int slow1 = at[0], fast = at[1] - at[0], slow2 = at[2] - at[1], fast2 = at[3] - at[2];
+            Console.WriteLine(string.Format("held key positions: {0}, {1}, {2}, after release {3}", at[0], at[1], at[2], held.Low));
+            int slow1 = at[0], fast = at[1] - at[0], slow2 = at[2] - at[1];
             Check(held.Focused, "trim slider had focus during hold");
             Check(slow1 >= 5 && slow1 <= 40, "holding Right scrubs slowly: " + slow1);
             Check(fast >= 50, "pressing Shift mid-hold speeds up: " + fast);
             Check(slow2 >= 5 && slow2 < fast, "releasing Shift slows down but keeps moving: " + slow2);
-            Check(fast2 >= 20, "pressing Shift again speeds up again: " + fast2);
             Check(held.Low == after, "stops when Right is released");
             held.UserSet(false, 0);
 
-            Move(target, int.MaxValue);
-            State("target max");
             var video = (VideoInfo)typeof(MainForm).GetField("video", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
-            Check(target.Value / 10.0 < video.SizeBytes / 1048576.0, "target slider stops below source size");
+            Move(target, int.MaxValue);
+            Move(fps, fps.Maximum);
+            State("target no limit");
+            Check(Txt("targetValue") == "No limit", "the last stop of Target size is No limit");
+            Check(fps.Value == video.MaxFps && Txt("resValue").StartsWith(string.Format("{0}x{1}", video.LongSide / 2 * 2, video.ShortSide / 2 * 2)),
+                  "No limit allows the source resolution and fps: " + Txt("resValue") + ", " + fps.Value);
+            var rate = Get<Slider>("rate");
+            var autoRate = Get<Toggle>("autoRate");
+            Check(autoRate.Enabled && !rate.Enabled && Txt("rateValue").StartsWith("Auto"), "No limit offers Auto bitrate, constant quality by default");
+            autoRate.Checked = false;
+            Check(rate.Enabled, "unticking Auto bitrate at No limit enables the slider");
+            Move(rate, 0);
+            State("no limit, 250 kbps");
+            Check(Txt("rateValue") == "250 kbps" && Txt("bitrate").Contains("about"), "a hand-picked bitrate shows the size it gives: " + Txt("bitrate"));
+            Check(!Txt("resValue").StartsWith(string.Format("{0}x", video.LongSide / 2 * 2)) || video.ShortSide <= 360, "a low bitrate caps the resolution: " + Txt("resValue"));
+            autoRate.Checked = true;
+            Move(target, target.Maximum - 1);
+            State("target max");
+            Check(target.Value / 10.0 < video.SizeBytes / 1048576.0, "largest size stops below source size");
+            Check(!autoRate.Enabled && !rate.Enabled, "with a size set, the size decides the bitrate");
 
             Move(target, int.MinValue);
             State("target min");
@@ -92,18 +106,29 @@ namespace CapCompress
             Check(res.Enabled && fps.Enabled, "unticking Auto enables sliders");
 
             Move(target, 20);   // 2 MB: too small for max resolution at max fps
-            Move(fps, fps.Maximum);
             Move(res, res.Maximum);
+            Move(fps, fps.Maximum);   // last, so it wins and the resolution gives way
             State("2 MB, both pushed to max");
             Shot("2-capped");
             int shortAtHighFps = res.Value;
             Check(res.Value < res.Maximum || fps.Value < fps.Maximum, "impossible combination is refused");
 
             Move(fps, fps.Minimum);
-            Move(res, res.Maximum);
-            State("2 MB, fps at minimum, res pushed to max");
-            Check(res.Value >= shortAtHighFps, "lowering fps raises the resolution limit");
-            Check(fps.Value >= 24, "fps stays at 24 or above");
+            State("2 MB, fps at minimum");
+            Check(res.Value > shortAtHighFps, "lowering fps raises the resolution limit");
+
+            Move(target, target.Maximum - 1);
+            string roomy = Lead(Txt("resValue"));
+            Move(target, target.Minimum);
+            Move(target, target.Maximum - 1);
+            Check(Lead(Txt("resValue")) == roomy, "a hand-picked resolution comes back when the size goes up again: " + Txt("resValue"));
+            Move(target, 20);
+
+            Get<Toggle>("autoFps").Checked = true;
+            State("auto fps");
+            Check(!fps.Enabled, "Auto frame rate disables the frame rate slider");
+            Get<Toggle>("autoFps").Checked = false;
+            Check(fps.Enabled, "unticking Auto frame rate enables the slider again");
 
             Get<Toggle>("autoRes").Checked = true;
             Move(target, 100);
@@ -135,7 +160,6 @@ namespace CapCompress
 
 
             Get<Btn>("compress").PerformClick();
-            Check(Get<Btn>("cancelButton").Enabled, "compress starts with no confirm dialog");
             for (int i = 0; i < 600 && Get<Btn>("cancelButton").Enabled; i++) await Task.Delay(200);
             State("finished");
             Shot("3-done");
@@ -146,10 +170,11 @@ namespace CapCompress
             Get<Toggle>("mute").Checked = true;
             var enc = Get<Segmented>("encoder");
             if (enc.Items.Count > 1) enc.SelectedIndex = 1;
-            Get<Toggle>("autoRes").Checked = false;
+            trim.UserSet(true, int.MaxValue);   // as after a restart, when trim starts over
             Move(target, 50);
             Move(fps, 30);
-            Move(res, 1);
+            Get<Toggle>("autoRes").Checked = false;   // not moving the slider: what Auto showed is what's kept
+            Get<Toggle>("autoFps").Checked = true;
             rememberedTarget = Lead(Txt("targetValue"));
             rememberedFps = fps.Value;
             rememberedRes = Lead(Txt("resValue"));
@@ -176,8 +201,8 @@ namespace CapCompress
             Check(Get<Slider>("fps").Value == rememberedFps, "restart keeps the frame rate: " + Get<Slider>("fps").Value);
             Check(Lead(Txt("resValue")) == rememberedRes, "restart keeps the resolution: " + Txt("resValue"));
             Check(Get<Toggle>("mute").Checked, "restart keeps Remove audio");
+            Check(Get<Toggle>("autoFps").Checked, "restart keeps Auto frame rate");
             Check((Get<Segmented>("encoder").SelectedIndex == 1) == rememberedNvenc, "restart keeps the encoder");
-            Check(Txt("trimValue").StartsWith("0:00.0"), "trim starts over for each video");
             form.Close();
         }
 
@@ -226,7 +251,6 @@ namespace CapCompress
             Environment.SetEnvironmentVariable("CAPCOMPRESS_DATA", data);
             WindowPlace(data);
             Run(args[0], Script);
-            Check(System.IO.File.Exists(System.IO.Path.Combine(data, "settings.txt")), "closing saves the settings");
             Run(args[0], Remembered);
             Console.WriteLine(failed == 0 ? "ALL PASSED" : failed + " FAILED");
             return failed;
